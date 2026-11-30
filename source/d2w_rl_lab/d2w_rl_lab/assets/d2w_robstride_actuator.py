@@ -232,7 +232,7 @@ class RobStrideActuator(DelayedPDActuator):
         self._joint_vel[:] = joint_vel
         control_action = super().compute(control_action, joint_pos, joint_vel)
 
-        # Mirror UnitreeActuator's explicit-effort output contract used by Go2.
+        # Use the explicit-effort output contract expected by the actuator interface.
         # DelayedPDActuator already computes the effort, but keeping these fields
         # explicit prevents position drives from being reintroduced downstream.
         control_action.joint_positions = None

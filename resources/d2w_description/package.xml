@@ -2,7 +2,7 @@
 <package format="3">
   <name>d2w_description</name>
   <version>0.0.0</version>
-  <description>D2W V3 robot description and preserved RS06 configuration, with a Unitree-style directory layout.</description>
+  <description>D2W V3 robot description and preserved RS06 configuration.</description>
   <!-- See LICENSING.md for the hardware/software split and upstream exceptions. -->
   <maintainer email="maintainer@example.invalid">D2W maintainer</maintainer>
   <license>CERN-OHL-W-2.0</license>
