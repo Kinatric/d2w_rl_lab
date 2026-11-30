@@ -2,7 +2,7 @@
 
 Kinatric licenses its own software and firmware contributions under **GNU GPL version 3 or any later version (GPL-3.0-or-later)** and its own robot hardware designs under **CERN-OHL-W-2.0**. These grants apply only to rights held by Kinatric and contributors authorized to make the grant. They do not claim ownership of upstream work.
 
-The full, unmodified texts are in [LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt) and [LICENSES/CERN-OHL-W-2.0.txt](LICENSES/CERN-OHL-W-2.0.txt). The root LICENSE contains the software license; this document defines its scope.
+The full, unmodified texts are in [licenses/GPL-3.0-or-later.txt](licenses/GPL-3.0-or-later.txt) and [licenses/CERN-OHL-W-2.0.txt](licenses/CERN-OHL-W-2.0.txt). The root LICENSE contains the software license; this document defines its scope.
 
 ## Coverage
 
