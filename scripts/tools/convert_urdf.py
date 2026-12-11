@@ -147,7 +147,7 @@ def _normalize_rigid_body_hierarchy(stage) -> int:
 def _normalize_visual_hierarchy(stage) -> int:
     """Rename importer-created per-body visual nodes to ``body/visuals``.
 
-    Apart from matching the previous Go2 hierarchy, this prevents broad rigid-body sensor patterns
+    This prevents broad rigid-body sensor patterns
     from attempting to treat a visual Xform such as ``Robot/base/base`` as another rigid body.
     """
     from pxr import Usd, UsdGeom, UsdPhysics
@@ -194,8 +194,7 @@ def _hide_collision_geometry(stage) -> int:
     """Hide collision branches from renderers without disabling their physics APIs.
 
     Newton deliberately renders colliders as a fallback for bodies without visual-only geometry.
-    The legacy Go2 asset instead inherited ``visibility=invisible`` from its collider hierarchy, so
-    author the same rendering intent on each importer-created collision branch.
+    Set ``visibility=invisible`` on each importer-created collision branch.
     """
     from pxr import Usd, UsdGeom, UsdPhysics
 

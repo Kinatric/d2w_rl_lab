@@ -3,7 +3,7 @@
 # Output-side specifications and explicitly unverified simulation assumptions
 # are distinguished below. The overload budget is not a winding-temperature model.
 # The URDF effort/velocity fields contain output-side physical maxima only. A
-# simulator enforces the instantaneous peak envelope, matching project Go2.
+# simulator enforces the instantaneous peak envelope.
 # Continuous/time-limited data remains reference metadata for this mode; it is
 # not a simulation temperature model or a hardware continuous-duty guarantee.
 

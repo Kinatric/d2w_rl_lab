@@ -1,36 +1,47 @@
 # D2W training code map
 
-All paths below are relative to `source/d2w_rl_lab/d2w_rl_lab/`.
+The registered task is `d2w-mixed-moe-cts`. Paths in the tables are relative
+to `source/d2w_rl_lab/d2w_rl_lab/` unless noted otherwise.
 
-| Entry | Responsibility |
-|---|---|
-| `tasks/d2w/native_cfg.py` | Effective Newton/PhysX environment; inherited terrain settings and ordered objective composition |
-| `tasks/d2w/env_cfg.py` | Robot observation/action groups, base reward/event/termination definitions |
-| `tasks/d2w/native_command.py` | Native command curriculum and extended zero-command intervals |
-| `tasks/d2w/stair_practice_command.py` | Focused stair sampling, performance cap, student-specific curriculum evidence |
-| `tasks/d2w/objectives/stair_probe.py` | Eligible high-speed probe sampling, excluded from promotion evidence |
-| `tasks/d2w/objectives/stair_sequence.py` | Front/rear placement and support-related objective composition |
-| `tasks/d2w/objectives/terrain_alignment.py` | Terrain-conditioned limb alignment and support diagnostics |
-| `tasks/d2w/objectives/stair_coordination.py` | Stair transfer, command practice and coordination building blocks |
-| `tasks/d2w/objectives/stair_traction.py` | Persistent loaded stair blockage and support-aware unloading cost |
-| `tasks/d2w/objectives/flat_speed_tracking.py`, `flat_speed_extension.py` | Flat speed deficit shaping and straight-only forward exploration to 2.6 m/s |
-| `tasks/d2w/objectives/focus_sampling.py`, `tasks/d2w/stop_mirror_command.py` | Focused flat commands and continuous move-to-stop episodes |
-| `tasks/d2w/objectives/lateral_load.py`, `lateral_load_math.py`, `load_observer.py` | Passive delivered-torque integration and support-aware lateral load relief |
-| `tasks/d2w/objectives/stationary_hold.py` | Stationary hold objectives |
-| `tasks/d2w/objectives/recovery_boundaries.py` | Reward applicability and recovery boundaries |
-| `tasks/d2w/learning.py` | Teacher/student parking-retention losses and adaptive PPO LR ceiling |
-| `tasks/d2w/runner.py` | Continuation metadata, two optimizer states, replay provenance/RNG, finite checkpoint checks and budget |
-| `tasks/d2w/rsl_rl_cfg.py` | Active algorithm, network, entropy, mirror augmentation and save interval |
-| `tasks/d2w/symmetry.py` | 16-action D2W reflection mapping |
-| `tasks/d2w/env/`, `manager/` | Environment step/reset behavior and hybrid action execution |
-| `assets/d2w_metadata.py` | Canonical ordering, resource identity and interface definitions |
-| `assets/d2w_robstride_actuator.py` | Actual delayed leg/wheel effort implementation |
-| `assets/d2w_robstride_motor.py`, `assets/d2w_wheel_motor.py` | RS06/RS02 envelopes and protection contracts |
+## Environment and training
 
-Other files in `objectives/` remain dependencies of the configuration chain. A reward definition existing in a file does not imply it is active: later `configure()` calls can replace it or set it to `None`. Consult the resolved `params/env.yaml` and reward-manager active terms for a particular run.
+| Path | Responsibility |
+| --- | --- |
+| `tasks/d2w/__init__.py` | Register the task. |
+| `assets/d2w.py`, `assets/d2w_metadata.py` | Load the robot and actuators, verify the asset identity, and define the joint order, control and export contracts. |
+| `tasks/d2w/native_cfg.py`, `tasks/d2w/env_cfg.py`, `tasks/d2w/mdp.py` | Configure the physics backend, randomization, resets, 16 actions and policy/critic observations. |
+| `tasks/d2w/native_command.py` | Sample velocity commands, transitions to a stop, slow turns, rolling arcs and stair commands. Limit commanded lateral acceleration. |
+| `tasks/d2w/curriculum.py`, `tasks/d2w/friction.py` | Update terrain difficulty, sample wheel materials and restore curriculum and friction state. |
+| `tasks/d2w/env/d2w_env.py`, `tasks/d2w/manager/observation_manager.py`, `tasks/d2w/observation_noise.py` | Check soft joint limits, apply joint observation noise, build term-major history and capture terminal observations before reset. |
+| `tasks/d2w/runner.py`, `tasks/d2w/rsl_rl_cfg.py` | Configure MoE-CTS, schedule entropy, enforce update budgets and restore both optimizers, terrain, materials and teacher/student roles. |
+| `tasks/d2w/symmetry.py` | Mirror actions and observations for training. |
+| `utils/terrains/terrain.py`, `tasks/mixed/` | Classify terrain at the robot's position and provide shared terrain and environment settings. |
 
-The packaging migration preserves effective training/playback configurations after normalizing Python module names and repository paths. It adds a reusable runner for lifecycle features previously applied by the local batch controller. No files under the original `tests/` directory or their datasets are published.
+## Rewards and diagnostics
 
-Migration does not establish universal policy safety, conflict-free rewards on every reachable state, or improvement over the existing checkpoint. Source equality and CPU contracts have a narrower meaning than a new full training/behavior validation.
+The files below are in `tasks/d2w/objectives/`.
 
-The November 11 source sync brings the current D2W objective chain and training reference from the working training project into this independent package. The independent D2W runner, replay/optimizer restoration and adaptive PPO learning-rate ceiling remain in place. Generated runtime assets and experiment scripts are not imported by this sync.
+| Files | What they compute |
+| --- | --- |
+| `config.py`, `rewards.py` | Active reward terms, weights and conditions for tracking, posture, stopping, turning and stair travel. |
+| `wheel_geometry.py`, `leg_clearance.py`, `lateral_clearance.py` | Wheel positions and signed clearances between wheels, legs, hubs and hip motors. Lateral clearance metrics use `Metrics/base_velocity/lat_clear_*`. |
+| `parked_support.py`, `rolling_support.py` | Wheel loading at rest and while rolling, parked wheel targets and loss of contact. |
+| `turn_bank.py`, `turn_station.py`, `turn_participation.py`, `turn_relocation.py`, `gait_symmetry.py` | Inward lean, wheel position over time, per-leg unloading, touchdown and gait symmetry. Lean metrics use `Metrics/base_velocity/bank_*`. |
+| `height_band.py`, `stair_support.py`, `stair_traction.py` | Local body height, wheel spin, support continuity and contact slip on stairs and slopes. |
+| `stair_progress.py`, `stair_surge.py`, `stair_yaw.py` | Progress along the command, stalls, reverse motion, overspeed, pitch rate and heading drift. Surge metrics use `Metrics/base_velocity/surge_*`. |
+| `motor_load.py`, `load_observer.py`, `traction_energy.py` | Applied torque over physics substeps, motor loading, mechanical power and tire friction utilization. |
+| `wheel_impact.py`, `wheel_impact_newton.py`, `wheel_impact_physx.py` | Wheel contact impacts for each physics backend. |
+| `zero_schedule.py` | Ramp selected terms from update 4,000 to 10,000 relative to the objective's origin. The runner logs `Policy/post_v40_ramp` and preserves the origin on resume. |
+
+## Entry points and run records
+
+From the repository root, `d2w_rl_lab.sh` checks project imports and launches
+`scripts/rsl_rl/train.py` or `scripts/rsl_rl/play.py`.
+`scripts/tools/verify_d2w_assets.py` checks the bundled asset manifest and
+receipt. The shared actor, teacher/student encoders, PPO, distillation and
+export are under `source/rsl_rl/rsl_rl/moe_cts/`.
+
+For a particular run, inspect `params/env.yaml` and `params/agent.yaml` for
+the resolved settings, `budget.json` for the update range, and
+`source_inventory.json` for source hashes. The checkpoint contains the state
+used for continuation.

@@ -375,7 +375,7 @@ def load_motor_spec(config_path: str | Path) -> RobStrideMotorSpec:
         stall_continuous_torque_nm=stall_continuous_torque_nm,
         output_equivalent_inertia_kg_m2=armature,
         output_joint_friction_nm=friction,
-        # Friction and the inherited Go2 delay remain unidentified estimates.
+        # Friction and the inherited actuator delay remain unidentified estimates.
         output_joint_friction_provenance="engineering_prior",
         actuator_delay_min_physics_steps=0,
         actuator_delay_max_physics_steps=4,

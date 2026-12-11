@@ -46,6 +46,7 @@ def export_model_config(
     num_actor_obs: int,
     num_actions: int,
     control_dt: float,
+    robot_contract: dict[str, Any] | None = None,
     filename: str = "config.yaml",
 ) -> str:
     """Write deployment metadata and the original training configs to YAML.
@@ -53,6 +54,10 @@ def export_model_config(
     The ``params/agent.yaml`` and ``params/env.yaml`` snapshots next to the
     checkpoint are embedded as portable YAML so playback overrides cannot
     silently replace the parameters that were actually used for training.
+
+    ``robot_contract`` records effective robot settings that are authored by
+    code after configuration loading (for example transient USD joint limits).
+    These cannot be reconstructed from the archived source-asset hash alone.
 
     Returns:
         Path to the generated YAML file.
@@ -144,6 +149,8 @@ def export_model_config(
             "environment": env_params or None,
         },
     }
+    if robot_contract is not None:
+        metadata["robot_contract"] = robot_contract
 
     config_path = os.path.join(path, filename)
     temporary_path = f"{config_path}.tmp"

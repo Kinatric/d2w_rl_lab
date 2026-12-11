@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import os
 import time
+from itertools import count
 import torch
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from tensordict import TensorDict
 from typing import Any, Callable
 
@@ -25,9 +27,12 @@ class BaseRunner(ABC):
     """Shared lifecycle for algorithms trained from on-policy environment rollouts."""
 
     def __init__(self, env: VecEnv, train_cfg: dict, log_dir: str | None = None, device: str = "cpu") -> None:
-        self.cfg = train_cfg
-        self.policy_cfg = train_cfg["policy"]
-        self.alg_cfg = train_cfg["algorithm"]
+        # Keep a complete resolved configuration for logging/export. Algorithm
+        # constructors consume class names and other options with pop(), so
+        # their keyword dictionaries must also be independent of this snapshot.
+        self.cfg = deepcopy(train_cfg)
+        self.policy_cfg = deepcopy(self.cfg["policy"])
+        self.alg_cfg = deepcopy(self.cfg["algorithm"])
         self.device = device
         self.env = env
 
@@ -55,7 +60,7 @@ class BaseRunner(ABC):
         )
         self.current_learning_iteration = 0
 
-    def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
+    def learn(self, num_learning_iterations: int | None, init_at_random_ep_len: bool = False) -> None:
         """Collect rollouts and update the configured algorithm."""
         self._before_learn()
 
@@ -72,8 +77,9 @@ class BaseRunner(ABC):
             self.alg.broadcast_parameters()
 
         start_it = self.current_learning_iteration
-        total_it = start_it + num_learning_iterations
-        for it in range(start_it, total_it):
+        total_it = None if num_learning_iterations is None else start_it + num_learning_iterations
+        iterations = count(start_it) if total_it is None else range(start_it, total_it)
+        for it in iterations:
             start = time.time()
             with torch.inference_mode():
                 for _ in range(self.cfg["num_steps_per_env"]):
@@ -104,9 +110,10 @@ class BaseRunner(ABC):
                 action_std=self.alg.action_std,
             )
 
-            if it % self.cfg["save_interval"] == 0:
+            if (self.logger.log_dir is not None and not self.logger.disable_logs
+                    and it % self.cfg["save_interval"] == 0):
                 self.save(
-                    os.path.join(self.logger.log_dir, f"model_{it}.pt"),  # type: ignore[arg-type]
+                    os.path.join(self.logger.log_dir, f"model_{it}.pt"),
                     iteration=it,
                 )
 

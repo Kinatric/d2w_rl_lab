@@ -20,7 +20,7 @@ Quick Start:
     python scripts/tools/maintain_utilization.py
 
 Full Command:
-    python scripts/tools/maintain_utilization.py --user wutianyang --gpu 2,3 \
+    python scripts/tools/maintain_utilization.py --gpu 2,3 \
         --reserve-mb 500 --slack-mb 64 --poll-interval 2.0
 
 Options:

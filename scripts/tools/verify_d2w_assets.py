@@ -1,4 +1,4 @@
-"""Validate the external D2W runtime package without starting simulation.
+"""Validate the bundled D2W runtime package without starting simulation.
 
 Usage: python scripts/tools/verify_d2w_assets.py
 """

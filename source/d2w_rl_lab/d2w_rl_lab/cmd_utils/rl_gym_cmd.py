@@ -1,9 +1,6 @@
-"""Velocity commands following the Go2 RL Gym sampling scheme.
+"""Body-frame velocity commands following the upstream ``_resample_commands`` convention.
 
-The ``rl_gym`` name records the source of the command-generation convention:
-the implementation follows ``_resample_commands`` from
-https://github.com/wty-yy/go2_rl_gym/blob/master/legged_gym/envs/base/legged_robot.py.
-"""
+See docs/licenses/D2W_NOTICE.md for the training source revision."""
 
 from __future__ import annotations
 
@@ -89,7 +86,7 @@ def _sample_single_interval(
 
 
 class RLGymVelCommand(CommandTerm):
-    """Generate velocity commands using the Go2 RL Gym sampling scheme."""
+    """Generate velocity commands using the velocity sampling scheme."""
 
     cfg: RLGymVelCommandCfg
     _env: ManagerBasedRLEnv
@@ -458,9 +455,15 @@ class RLGymVelCommand(CommandTerm):
         self._update_env_command_ranges()
 
     def _apply_terrain_command_limits(self, env_ids: Sequence[int] | None = None) -> None:
-        """Clip saved requests using current limits without discarding their original values."""
+        """Preserve the sampled command's coupling while applying terrain limits.
+
+        Coupled components removed from a request stay removed until resampling.
+        Terrain-only clipping does not overwrite the remaining request: e.g., a
+        fast straight vx can recover on flat ground without reviving vy or yaw.
+        """
         if env_ids is None:
             env_ids = slice(None)
+        _apply_command_clip_rules(self._requested_velocity_command_b, env_ids, self.cfg.command_clip_rules)
         limits = self._env_command_ranges[env_ids]
         self.velocity_command_b[env_ids] = torch.clamp(
             self._requested_velocity_command_b[env_ids], min=limits[..., 0], max=limits[..., 1]
@@ -728,7 +731,7 @@ class RLGymVelCommandCfg(CommandTermCfg):
             },
         },
     ]
-    """Priority-ordered coupling rules applied after sampling and current-terrain clipping.
+    """Priority-ordered coupling rules applied to saved requests and clipped commands.
 
     Each rule triggers when the magnitude of its ``command`` exceeds ``limit``,
     then clamps every command listed in ``clip`` into the given range. Rules are

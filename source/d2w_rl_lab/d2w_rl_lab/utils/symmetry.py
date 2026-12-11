@@ -1,4 +1,4 @@
-"""Symmetry observation and action augmentation for Go2."""
+"""Symmetry observation and action augmentation for D2W."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from tensordict import TensorDict
 
 
 class ReferenceSymmetryMapper:
-    """Mirror Go2 observations and actions across the robot sagittal plane."""
+    """Mirror D2W observations and actions across the robot sagittal plane."""
 
     JOINT_PERM = [3, 4, 5, 0, 1, 2, 9, 10, 11, 6, 7, 8]
     JOINT_SIGN = [-1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1]
@@ -143,10 +143,10 @@ class ReferenceSymmetryMapper:
 
 
 class ReferenceSymmetry:
-    """Go2 symmetry augmentation for PPO mini-batches."""
+    """D2W symmetry augmentation for PPO mini-batches."""
 
     def __init__(self, env) -> None:
-        """Create the shared Go2 symmetry mapper."""
+        """Create the shared D2W symmetry mapper."""
         self.mapper = ReferenceSymmetryMapper(env)
         self.num_aug = 2
 

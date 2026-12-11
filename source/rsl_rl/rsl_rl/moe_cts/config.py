@@ -49,6 +49,7 @@ class RslRlMoeCtsAlgorithmCfg:
     num_mini_batches: int = MISSING
     learning_rate: float = MISSING
     student_encoder_learning_rate: float = MISSING
+    student_action_loss_coef: float = 0.0
     schedule: str = MISSING
     gamma: float = MISSING
     lam: float = MISSING

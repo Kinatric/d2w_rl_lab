@@ -41,6 +41,9 @@ class TorchMoeCtsHistoryExporter(torch.nn.Module):
             copy.deepcopy(single_obs_normalizer) if single_obs_normalizer is not None else torch.nn.Identity()
         )
         self.register_buffer("obs_history", torch.zeros(1, self.num_actor_obs, dtype=torch.float32))
+        # Isaac Lab CircularBuffer repeats the first observation across every
+        # history slot after a reset. Keep deployment's initial input identical.
+        self._history_initialized = False
 
     def forward(self, single_obs: torch.Tensor) -> torch.Tensor:
         if single_obs.dim() == 1:
@@ -58,13 +61,17 @@ class TorchMoeCtsHistoryExporter(torch.nn.Module):
             block_end = history_offset + block_size
             single_end = single_offset + dimension
             block = self.obs_history[:, history_offset:block_end]
-            next_history[:, history_offset:block_end] = torch.cat(
-                [block[:, dimension:], single_obs[:, single_offset:single_end]],
-                dim=-1,
-            )
+            newest = single_obs[:, single_offset:single_end]
+            if self._history_initialized:
+                next_history[:, history_offset:block_end] = torch.cat(
+                    [block[:, dimension:], newest], dim=-1,
+                )
+            else:
+                next_history[:, history_offset:block_end] = newest.repeat(1, self.history_len)
             history_offset = block_end
             single_offset = single_end
         self.obs_history.copy_(next_history)
+        self._history_initialized = True
 
         normalized_single_obs = self.single_obs_normalizer(single_obs)
         actor_obs = self.actor_obs_normalizer(self.obs_history)
@@ -76,6 +83,7 @@ class TorchMoeCtsHistoryExporter(torch.nn.Module):
     def reset(self) -> None:
         """Clear the internally maintained observation history."""
         self.obs_history.zero_()
+        self._history_initialized = False
 
     def export(self, path: str, filename: str) -> None:
         os.makedirs(path, exist_ok=True)

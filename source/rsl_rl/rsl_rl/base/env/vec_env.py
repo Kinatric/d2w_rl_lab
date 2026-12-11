@@ -243,13 +243,30 @@ class RslRlVecEnvWrapper(VecEnv):
 
             # The base environment has already passed its automatic-reset stage, so
             # reset the affected environments explicitly and return their fresh state.
+            # Let curricula classify this externally detected failure during the
+            # reset, without changing the termination manager's retained buffers.
+            missing = object()
+            previous_failure_mask = getattr(self.unwrapped, "_rl_external_reset_failure_mask", missing)
+            self.unwrapped._rl_external_reset_failure_mask = invalid_mask
             try:
-                reset_obs_dict, _ = self.unwrapped.reset(env_ids=invalid_env_ids)
+                reset_obs_dict, reset_extras = self.unwrapped.reset(env_ids=invalid_env_ids)
             except TypeError as error:
                 raise RuntimeError(
                     "Partial reset after a non-finite output requires an environment whose reset() "
                     "method accepts env_ids."
                 ) from error
+            finally:
+                if previous_failure_mask is missing:
+                    del self.unwrapped._rl_external_reset_failure_mask
+                else:
+                    self.unwrapped._rl_external_reset_failure_mask = previous_failure_mask
+            # Keep this additional reset batch separate from ordinary resets
+            # in the same step. Only curriculum diagnostics are included: the
+            # invalid episode's reward logs may themselves be non-finite.
+            reset_log = {key: value for key, value in reset_extras.get("log", {}).items()
+                         if key.startswith("Curriculum/terrain_levels/")}
+            if reset_log:
+                extras["reset_log_batches"] = [*extras.get("reset_log_batches", ()), reset_log]
             self._request_hard_reset(invalid_env_ids)
             reset_obs = TensorDict(reset_obs_dict, batch_size=[self.num_envs])
             obs = obs.clone()
@@ -270,7 +287,9 @@ class RslRlVecEnvWrapper(VecEnv):
 
         dones = (terminated | truncated).to(dtype=torch.long)
         if not self.unwrapped.cfg.is_finite_horizon:
-            extras["time_outs"] = truncated
+            # A true failure takes precedence when a timeout occurs on the same
+            # step; only time limits without a failure may bootstrap the value.
+            extras["time_outs"] = truncated & ~terminated
 
         return obs, rewards, dones, extras
 

@@ -1,4 +1,4 @@
-"""Go2 locomotion environment configuration for Isaac Lab physics backends."""
+"""wheeled locomotion environment configuration for Isaac Lab physics backends."""
 
 import copy
 import os
@@ -64,13 +64,10 @@ JOINT_NAMES = [
 ]
 BASE_LINK_NAME = "base"
 FOOT_LINK_NAME = ".*_foot"
-BASE_HEIGHT_TARGET = 0.38
-BASE_HEIGHT_SCAN_X_RANGE = (-0.2, 0.2)
-BASE_HEIGHT_SCAN_Y_RANGE = (-0.15, 0.15)
 
 @configclass
 class PhysicsCfg(PresetCfg):
-    """Physics backends supported by the Go2 mixed-terrain task."""
+    """Physics backends supported by the mixed-terrain task."""
 
     isaacsim_physx = PhysxCfg(
         gpu_max_rigid_patch_count=2 * 1024 * 1024,
@@ -469,105 +466,8 @@ class ObservationsCfg:
 
 @configclass
 class RewardsCfg:
-    """Reward terms for the MDP."""
-
-    # Target-tracking rewards
-    track_lin_vel_xy_exp = RewTerm(
-        func=mdp.track_lin_vel_xy_exp,
-        weight=2.0,
-        params={"command_name": "base_velocity", "std": 0.5},
-    )
-    track_ang_vel_z_exp = RewTerm(
-        func=mdp.track_ang_vel_z_exp,
-        weight=1.0,
-        params={"command_name": "base_velocity", "std": 0.5},
-    )
-
-    # Regularization rewards
-    lin_vel_z_l2 = RewTerm(func=mdp.lin_vel_z_l2, weight=-2.0)
-    ang_vel_xy_l2 = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.05)
-    joint_acc_l2 = RewTerm(
-        func=mdp.clipped_joint_acc_l2,
-        weight=preset(default=-3.0e-7, isaacsim_physx=-1.0e-7, newton_mjwarp=-3.0e-7),
-        params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=JOINT_NAMES),
-            "max_penalty": 1.0e8,
-        },
-    )
-    joint_power = RewTerm(
-        func=mdp.joint_power,
-        weight=preset(default=-1.5e-5, isaacsim_physx=-2.0e-5, newton_mjwarp=-1.5e-5),
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names=JOINT_NAMES)},
-    )
-    joint_torques_l2 = RewTerm(
-        func=mdp.joint_torques_l2,
-        weight=preset(default=-6e-5, isaacsim_physx=-1.0e-4, newton_mjwarp=-6e-5),
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names=JOINT_NAMES)},
-    )
-    base_height_l2 = RewTerm(
-        func=mdp.base_height_l2,
-        weight=-1.0,
-        params={
-            "asset_cfg": SceneEntityCfg("robot", body_names=BASE_LINK_NAME),
-            "target_height": BASE_HEIGHT_TARGET,
-            "sensor_cfg": SceneEntityCfg("height_scanner"),
-            "x_range": BASE_HEIGHT_SCAN_X_RANGE,
-            "y_range": BASE_HEIGHT_SCAN_Y_RANGE,
-        },
-    )
-    action_rate_l2 = RewTerm(
-        func=mdp.clipped_action_rate_l2,
-        weight=-0.01,
-        params={"max_penalty": 20.0},
-    )
-    action_smoothness_l2 = RewTerm(
-        func=mdp.clipped_action_smoothness_l2,
-        weight=-0.01,
-        params={"max_penalty": 50.0},
-    )
-    undesired_contacts = RewTerm(
-        func=mdp.undesired_contacts,
-        weight=-1.0,
-        params={
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_thigh|.*_calf"),
-            "threshold": preset(default=110.0, isaacsim_physx=5.0, newton_mjwarp=110.0),
-        },
-    )
-    joint_pos_limits = RewTerm(
-        func=mdp.joint_pos_limits,
-        weight=-2.0,
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names=JOINT_NAMES)},
-    )
-    feet_regulation = RewTerm(
-        func=mdp.feet_regulation,
-        weight=-0.05,
-        params={
-            "base_height_target": BASE_HEIGHT_TARGET,
-            "asset_cfg": SceneEntityCfg("robot", body_names=FOOT_LINK_NAME),
-            "sensor_cfg": SceneEntityCfg("height_scanner"),
-            "x_range": BASE_HEIGHT_SCAN_X_RANGE,
-            "y_range": BASE_HEIGHT_SCAN_Y_RANGE,
-        },
-    )
-    hip_pos_penalty_l1 = RewTerm(
-        func=mdp.joint_pos_penalty_l1,
-        weight=-0.05,
-        params={
-            "command_name": "base_velocity",
-            "asset_cfg": SceneEntityCfg("robot", joint_names=".*_hip_joint"),
-            "stand_still_scale": 10.0,
-            "stand_cmd_idxs": [1, 2],
-        },
-    )
-    joint_pos_penalty_l1 = RewTerm(
-        func=mdp.joint_pos_penalty_l1,
-        weight=-0.01,
-        params={
-            "command_name": "base_velocity",
-            "asset_cfg": SceneEntityCfg("robot", joint_names=".*_(thigh|calf)_joint"),
-            "stand_still_scale": 10.0,
-        },
-    )
+    """Abstract shared scene: D2W supplies its sole reward configuration."""
+    pass
 
 
 @configclass
@@ -596,26 +496,6 @@ class CurriculumCfg:
     """Curriculum terms for the MDP."""
 
     terrain_levels = CurrTerm(func=mdp.TerrainLevelsVelGym)
-    base_linear_velocity_z = CurrTerm(
-        func=mdp.gradual_reward_weight_modification,
-        params={
-            "term_name": "lin_vel_z_l2",
-            "initial_weight": -2.0,
-            "final_weight": 0.0,
-            "start_it": 0,
-            "end_it": 1500,
-        },
-    )
-    base_height = CurrTerm(
-        func=mdp.gradual_reward_weight_modification,
-        params={
-            "term_name": "base_height_l2",
-            "initial_weight": -1.0,
-            "final_weight": -10.0,
-            "start_it": 0,
-            "end_it": 5000,
-        },
-    )
 
 
 @configclass
@@ -626,7 +506,7 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
     """Default terrain collision backend, overridable with ``D2W_MIXED_TERRAIN``."""
 
     # Simulation settings
-    # Go2 motor curves and delays require the custom Python actuator path.
+    # The motor curves and delays require the custom Python actuator path.
     sim: SimulationCfg = SimulationCfg(physics=PhysicsCfg(), use_newton_actuators=False)
     # Scene settings
     scene: RobotSceneCfg = RobotSceneCfg(num_envs=16384, env_spacing=0.5)

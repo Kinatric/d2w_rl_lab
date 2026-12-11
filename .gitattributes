@@ -19,3 +19,7 @@
 *.hdr -filter -diff -merge -text
 *.pt -filter -diff -merge -text
 *.jit -filter -diff -merge -text
+
+# The runtime manifest hashes both source and converted files byte for byte.
+resources/d2w_description/** -text -filter
+resources/d2w_runtime/** -text -filter

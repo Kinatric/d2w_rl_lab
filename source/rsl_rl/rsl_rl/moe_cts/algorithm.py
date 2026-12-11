@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Generator
 from typing import Any
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -50,6 +52,7 @@ class MoECTS(BaseAlgorithm):
         device: str = "cpu",
         symmetry: Any | None = None,
         multi_gpu_cfg: dict[str, int] | None = None,
+        student_action_loss_coef: float = 0.0,
     ) -> None:
         if not isinstance(policy, ActorCriticMoECTS):
             raise TypeError(f"MoECTS requires ActorCriticMoECTS, got {type(policy).__name__}.")
@@ -57,6 +60,9 @@ class MoECTS(BaseAlgorithm):
             raise ValueError(f"teacher_env_ratio must be in (0, 1), got {teacher_env_ratio}.")
 
         super().__init__(policy, learning_rate, device, multi_gpu_cfg)
+        if not math.isfinite(student_action_loss_coef) or student_action_loss_coef < 0.:
+            raise ValueError("Student action-distillation coefficient must be finite and nonnegative.")
+        self.student_action_loss_coef = float(student_action_loss_coef)
         self.storage = storage
         self.transition = MoeCtsRolloutStorage.Transition()
         self.symmetry = symmetry
@@ -148,26 +154,80 @@ class MoECTS(BaseAlgorithm):
         dones: torch.Tensor,
         extras: dict[str, Any],
     ) -> None:
-        self.policy.update_normalization(obs)
         teacher_indices = self.teacher_env_idxs
         student_indices = self.student_env_idxs
         rewards = rewards.clone()
+        # Evaluate the actual pre-reset end state with the same normalizer
+        # version used for act(). Returned obs may already belong to a new
+        # episode, and transition.values is V(s_t), neither is V(s_t+1).
+        if "time_outs" in extras:
+            rewards += self.gamma * self._terminal_bootstrap_values(obs, dones, extras)
+        self.policy.update_normalization(obs)
         self.transition.rewards = torch.cat([rewards[teacher_indices], rewards[student_indices]], dim=0)
         self.transition.dones = torch.cat([dones[teacher_indices], dones[student_indices]], dim=0)
-
-        if "time_outs" in extras:
-            time_outs = extras["time_outs"].to(self.device)
-            reordered_time_outs = torch.cat([time_outs[teacher_indices], time_outs[student_indices]], dim=0)
-            assert self.transition.values is not None
-            assert self.transition.rewards is not None
-            self.transition.rewards += self.gamma * torch.squeeze(
-                self.transition.values * reordered_time_outs.unsqueeze(1),
-                1,
-            )
 
         self.storage.add_transition(self.transition)
         self.transition.clear()
         self.policy.reset(dones)
+
+    @torch.no_grad()
+    def _terminal_bootstrap_values(self, obs, dones, extras):
+        """Evaluate packed D2W terminal rows, routed by actual environment role.
+
+        The wrapper can suppress a previously captured timeout after detecting
+        a nonfinite output. Packed IDs may therefore be a superset of the final
+        mask; unused rows are never evaluated. Required data must be finite and
+        complete. A missing terminal state cannot silently fall back to V(s_t).
+        """
+        count = self.teacher_num_envs + self.student_num_envs
+        time_outs = extras["time_outs"]
+        if not isinstance(time_outs, torch.Tensor) or time_outs.dtype != torch.bool or time_outs.shape != (count,):
+            raise ValueError("time_outs must be a boolean vector with one entry per environment.")
+        time_outs = time_outs.to(self.device)
+        if torch.any(time_outs & ~dones.to(self.device).bool()):
+            raise ValueError("A timeout must also be marked done.")
+        values = torch.zeros(count, dtype=obs["critic"].dtype, device=self.device)
+        wanted = time_outs.nonzero(as_tuple=False).flatten()
+        if wanted.numel() == 0 and "terminal_env_ids" not in extras and "terminal_obs" not in extras:
+            return values
+        ids = extras.get("terminal_env_ids")
+        packed = extras.get("terminal_obs")
+        if (not isinstance(ids, torch.Tensor) or ids.dtype != torch.long or ids.ndim != 1
+                or not isinstance(packed, (dict, TensorDict))):
+            raise RuntimeError("A timeout requires packed terminal_obs and long terminal_env_ids from D2WEnv.")
+        ids = ids.to(self.device)
+        if (torch.any((ids < 0) | (ids >= count))
+                or ids.unique().numel() != ids.numel()):
+            raise ValueError("terminal_env_ids must be unique valid environment indices.")
+        row_for_env = torch.full((count,), -1, dtype=torch.long, device=self.device)
+        row_for_env[ids] = torch.arange(ids.numel(), device=self.device)
+        rows = row_for_env[wanted]
+        if torch.any(rows < 0):
+            raise RuntimeError("Packed terminal observations do not cover every active timeout.")
+        selected = {}
+        for key in ("policy", "single_obs", "critic"):
+            tensor = packed.get(key)
+            expected_shape = (ids.numel(), *obs[key].shape[1:])
+            if not isinstance(tensor, torch.Tensor) or tensor.shape != expected_shape or tensor.dtype != obs[key].dtype:
+                raise ValueError(f"Invalid packed terminal observation {key!r}; expected {expected_shape} / {obs[key].dtype}.")
+            selected[key] = tensor.to(self.device)[rows]
+            if not torch.isfinite(selected[key]).all():
+                raise RuntimeError(f"Nonfinite terminal observation {key!r}; cannot bootstrap this timeout.")
+        if wanted.numel() == 0:
+            return values
+        terminal = TensorDict(selected, batch_size=[wanted.numel()], device=self.device)
+        is_teacher = torch.zeros(count, dtype=torch.bool, device=self.device)
+        is_teacher[self.teacher_env_idxs] = True
+        for role in (True, False):
+            role_rows = (is_teacher[wanted] == role).nonzero(as_tuple=False).flatten()
+            if role_rows.numel():
+                role_values = self.policy.evaluate(terminal[role_rows], is_teacher=role)
+                if role_values.shape != (role_rows.numel(), 1):
+                    raise ValueError("The terminal critic must return one scalar value per selected environment.")
+                if not torch.isfinite(role_values).all():
+                    raise RuntimeError("The critic produced nonfinite values for a terminal observation.")
+                values[wanted[role_rows]] = role_values.squeeze(-1)
+        return values
 
     def compute_returns(self, obs: TensorDict) -> None:
         storage = self.storage
@@ -324,7 +384,7 @@ class MoECTS(BaseAlgorithm):
         generator: Generator,
         teacher_samples: int,
     ) -> tuple[dict[str, float], int]:
-        totals = {"mean_latent_loss": 0.0, "mean_load_balance_loss": 0.0}
+        totals = {"mean_latent_loss": 0.0, "mean_load_balance_loss": 0.0, "mean_action_distillation_loss": 0.0}
         student_updates = 0
         for batch in generator:
             obs_batch = batch[0]
@@ -337,7 +397,28 @@ class MoECTS(BaseAlgorithm):
             mean_usage = gating_weights.mean(dim=0)
             target_usage = torch.full_like(mean_usage, 1.0 / gating_weights.shape[1])
             load_balance_loss = (mean_usage - target_usage).pow(2).mean()
-            student_loss = latent_loss + self.load_balance_coef * load_balance_loss
+            action_loss = student_latent.new_zeros(())
+            if self.student_action_loss_coef:
+                single_obs = self.policy.single_obs_normalizer(obs_batch["single_obs"][teacher_samples:])
+                with torch.no_grad():
+                    teacher_actions = self.policy.actor(torch.cat((teacher_latent, single_obs), dim=-1))
+                # Fit behavior as well as latent coordinates on every sampled
+                # command. Detached functional parameters preserve the actor's
+                # PPO training while this auxiliary pass updates only the student.
+                actor_state = {
+                    name: value.detach() for name, value in
+                    (*self.policy.actor.named_parameters(), *self.policy.actor.named_buffers())
+                }
+                student_actions = torch.func.functional_call(
+                    self.policy.actor, actor_state,
+                    (torch.cat((student_latent, single_obs), dim=-1),), strict=True,
+                )
+                if self.policy.state_dependent_std:
+                    teacher_actions = teacher_actions[..., 0, :]
+                    student_actions = student_actions[..., 0, :]
+                action_loss = (teacher_actions - student_actions).square().mean()
+            student_loss = (latent_loss + self.load_balance_coef * load_balance_loss
+                            + self.student_action_loss_coef * action_loss)
 
             self.optimizer_stu_enc.zero_grad()
             student_loss.backward()
@@ -345,6 +426,7 @@ class MoECTS(BaseAlgorithm):
                 self.reduce_parameters()
             nn.utils.clip_grad_norm_(self.policy.student_moe_encoder.parameters(), self.max_grad_norm)
             self.optimizer_stu_enc.step()
+            totals["mean_action_distillation_loss"] += action_loss.item()
             totals["mean_latent_loss"] += latent_loss.item()
             totals["mean_load_balance_loss"] += load_balance_loss.item()
             student_updates += 1

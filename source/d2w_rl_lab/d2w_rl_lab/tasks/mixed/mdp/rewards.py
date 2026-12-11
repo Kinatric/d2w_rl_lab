@@ -1,4 +1,4 @@
-"""Reward terms used by the Go2 mixed-terrain task."""
+"""Reward terms used by the mixed-terrain task."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _is_robot_on_flat_terrain(env: ManagerBasedRLEnv) -> torch.Tensor:
 
 
 def _velocity_command_b(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
-    """Resolve the raw Go2 Gym body-frame velocity target."""
+    """Resolve the raw body-frame velocity target."""
     return env.command_manager.get_command(command_name)
 
 
