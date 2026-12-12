@@ -102,7 +102,7 @@ class RslRlPpoAlgorithmCfg:
     """Whether to normalize advantages separately in each mini-batch."""
 
     symmetry_cfg: SymmetryCfg = SymmetryCfg()
-    """Symmetry augmentation, enabled by default with the Go2 implementation."""
+    """Symmetry augmentation, enabled by default with the shared implementation."""
 
 
 @configclass

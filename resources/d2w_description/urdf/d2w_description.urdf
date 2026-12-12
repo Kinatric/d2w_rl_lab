@@ -1,4 +1,4 @@
-<robot name="D2W_Go2WAligned">
+<robot name="D2W">
   <link name="base_link">
     <inertial>
       <origin xyz="1.5167376e-05 0.00386848999999997 -0.00345893" rpy="0 0 0" />

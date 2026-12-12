@@ -45,7 +45,7 @@ parser.add_argument(
     help="Physics preset. Defaults to Newton MuJoCo-Warp.",
 )
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
-parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
+parser.add_argument("--max_iterations", type=int, default=None, help="RL policy training iterations (0 for open-ended D2W training).")
 parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
@@ -204,7 +204,7 @@ def train(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg, log_dir:
         if resume_path is not None:
             print(f"[INFO]: Loading model checkpoint from: {resume_path}")
             # load previously trained model
-            runner.load(resume_path)
+            runner.load(resume_path, map_location="cpu")
             # iteration-based curriculum continue instead of restarting.
             completed_iterations = runner.current_learning_iteration + 1
             env.unwrapped.common_step_counter = completed_iterations * agent_cfg.num_steps_per_env
@@ -215,7 +215,7 @@ def train(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg, log_dir:
 
         # dump the configuration into log-directory
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
-        dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg_dict)
+        dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), runner.cfg)
         # copy the environment configuration file to the log directory
         shutil.copy(
             inspect.getfile(env_cfg.__class__),

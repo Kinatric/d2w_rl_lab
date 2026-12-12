@@ -1,4 +1,4 @@
-"""Direct-mesh generation backend for the Go2 mixed terrain.
+"""Direct-mesh generation backend for the mixed terrain.
 
 Each sub-terrain is converted into a closed watertight triangular mesh at
 generation time, giving sharp stair and obstacle edges without the regular
@@ -293,11 +293,95 @@ def _box_obstacle_mesh(
     return mesh, _height_field_origin(heights, terrain_size, horizontal_scale, vertical_scale)
 
 
+def stair_tread_for_tile(difficulty: float, cfg, num_rows: int) -> float | None:
+    """Tread of one stair tile, or None to keep the height-field tread (v42).
+
+    The curriculum draws difficulty = (row + U) / num_rows with U uniform, so
+    the fractional part of difficulty * num_rows is the tile's own uniform
+    draw. Reusing it adds no random draw, leaving every other tile, height
+    and origin of the generator unchanged.
+    """
+    variation = getattr(cfg, "tread_variation", None)
+    if variation is None:
+        return None
+    fraction, low, high = (float(value) for value in variation)
+    u = float(difficulty) * int(num_rows) % 1.0
+    if fraction <= 0.0 or u < 1.0 - fraction:
+        return None
+    return low + (u - (1.0 - fraction)) / fraction * (high - low)
+
+
+def _retread_axis(lower: list[float], upper: list[float], tread: float) -> tuple[np.ndarray, np.ndarray]:
+    """Piecewise-linear knots moving riser k to first riser +- (k - 1) * tread.
+
+    lower/upper: one axis' level bounds, outer (tile edge) to inner (platform).
+    Level 0 is the tile rim and level 1 the first step; both stay in place.
+    """
+    old = list(lower) + list(reversed(upper))
+    new_lower = [lower[0], lower[1]] + [lower[1] + (k - 1) * tread for k in range(2, len(lower))]
+    new_upper = [upper[0], upper[1]] + [upper[1] - (k - 1) * tread for k in range(2, len(upper))]
+    new = new_lower + list(reversed(new_upper))
+    old, new = np.asarray(old, dtype=np.float64), np.asarray(new, dtype=np.float64)
+    if np.any(np.diff(old) <= 0.0) or np.any(np.diff(new) <= 0.0):
+        raise ValueError("Stair tread does not fit the tile")
+    return old, new
+
+
+# The spawn origin is the highest point of the central 2 m x 2 m patch; the
+# retreaded platform must still cover it with margin.
+MIN_RETREAD_PLATFORM_M = 2.2
+
+
+def _retread_stair_surface(
+    surface: trimesh.Trimesh, cfg, tread: float
+) -> tuple[trimesh.Trimesh, float | None]:
+    """Move the risers of a regular pyramid-stair surface to a new uniform tread.
+
+    Heights, the step count, the tile rim and the first riser are kept; the
+    top platform absorbs the difference. Every vertex is mapped by a monotone
+    piecewise-linear function per axis, so vertical risers stay vertical and
+    the box conversion sees the same strictly nested levels. A tread that
+    would leave less than MIN_RETREAD_PLATFORM_M of platform is clamped to the
+    longest tread that fits. Returns the surface and the tread used (None when
+    the surface is left unchanged).
+    """
+    horizontal_scale = float(cfg.horizontal_scale)
+    num_rows = int(cfg.size[0] / horizontal_scale) + 1
+    num_cols = int(cfg.size[1] / horizontal_scale) + 1
+    vertices = np.asarray(surface.vertices, dtype=np.float64).copy()
+    if len(vertices) != num_rows * num_cols:
+        raise ValueError("Stair retread requires a regular height-field surface.")
+    grid = vertices.reshape(num_rows, num_cols, 3)
+    levels = []
+    for height in np.unique(grid[:, :, 2]):
+        level = grid[np.isclose(grid[:, :, 2], height, atol=1.0e-7)]
+        levels.append((level[:, 0].min(), level[:, 0].max(), level[:, 1].min(), level[:, 1].max()))
+    levels.sort(key=lambda b: (b[1] - b[0]) * (b[3] - b[2]), reverse=True)
+    if len(levels) < 3:
+        return surface, None
+    steps = len(levels) - 2
+    width = min(levels[1][1] - levels[1][0], levels[1][3] - levels[1][2])
+    tread = min(float(tread), (width - MIN_RETREAD_PLATFORM_M) / (2.0 * steps))
+    if not np.isfinite(tread) or tread <= 0.0:
+        return surface, None
+    x_old, x_new = _retread_axis([b[0] for b in levels], [b[1] for b in levels], tread)
+    y_old, y_new = _retread_axis([b[2] for b in levels], [b[3] for b in levels], tread)
+    vertices[:, 0] = np.interp(vertices[:, 0], x_old, x_new)
+    vertices[:, 1] = np.interp(vertices[:, 1], y_old, y_new)
+    return trimesh.Trimesh(vertices=vertices, faces=np.asarray(surface.faces), process=False), tread
+
+
 def _stairs_mesh(
     difficulty: float,
     cfg: terrain_gen.HfPyramidStairsTerrainCfg,
-) -> tuple[trimesh.Trimesh, np.ndarray]:
-    """Convert the exact discrete stair height field into closed box rings."""
+    tread: float | None = None,
+) -> tuple[trimesh.Trimesh, np.ndarray, float | None]:
+    """Convert the exact discrete stair height field into closed box rings.
+
+    With ``tread`` (v42) the risers move to that uniform tread before the box
+    conversion. The origin is taken from the unchanged height field. Returns
+    the mesh, the origin and the tread used (None for the height-field tread).
+    """
     heights, terrain_size, horizontal_scale, vertical_scale = _height_field_with_border(
         difficulty, cfg
     )
@@ -308,8 +392,10 @@ def _stairs_mesh(
         _effective_slope_threshold(cfg),
     )
     surface = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    if tread is not None:
+        surface, tread = _retread_stair_surface(surface, cfg, tread)
     mesh = PerSubTerrainSlopeThresholdGenerator._heightfield_stairs_to_boxes(surface, cfg)
-    return mesh, _height_field_origin(heights, terrain_size, horizontal_scale, vertical_scale)
+    return mesh, _height_field_origin(heights, terrain_size, horizontal_scale, vertical_scale), tread
 
 
 def _closed_flat_mesh(
@@ -353,7 +439,20 @@ class MixedMeshTerrainGenerator(PerSubTerrainSlopeThresholdGenerator):
 
     def __init__(self, cfg, device: str = "cpu"):
         self._stair_outline_chunks: list[np.ndarray] = []
+        self._last_stair_tread: float | None = None
+        # v42: (row, col) -> tread in meters, or None for the 0.30 m height-field tread.
+        self.stair_treads: dict[tuple[int, int], float | None] = {}
+        # Drawn treads shortened to keep the minimum top platform.
+        self.stair_treads_clamped = 0
         super().__init__(cfg=cfg, device=device)
+        if self.stair_treads:
+            varied = [value for value in self.stair_treads.values() if value is not None]
+            print(
+                f"[D2W terrain] stair tiles {len(self.stair_treads)}, varied tread {len(varied)}"
+                + (f" ({min(varied):.3f}-{max(varied):.3f} m)" if varied else "")
+                + f", clamped {self.stair_treads_clamped}",
+                flush=True,
+            )
         if self._stair_outline_chunks:
             segments = np.concatenate(self._stair_outline_chunks)
             transform = np.eye(4)
@@ -364,7 +463,10 @@ class MixedMeshTerrainGenerator(PerSubTerrainSlopeThresholdGenerator):
     def _get_terrain_mesh(self, difficulty: float, cfg: SubTerrainBaseCfg):
         work_cfg = copy.deepcopy(cfg)
         if isinstance(work_cfg, terrain_gen.HfPyramidStairsTerrainCfg):
-            mesh, origin = _stairs_mesh(difficulty, work_cfg)
+            drawn = stair_tread_for_tile(difficulty, cfg, self.cfg.num_rows)
+            mesh, origin, self._last_stair_tread = _stairs_mesh(difficulty, work_cfg, drawn)
+            if drawn is not None and (self._last_stair_tread is None or self._last_stair_tread < drawn - 1.0e-9):
+                self.stair_treads_clamped += 1
         elif isinstance(work_cfg, terrain_gen.HfDiscreteObstaclesTerrainCfg):
             mesh, origin = _box_obstacle_mesh(difficulty, work_cfg)
         elif isinstance(work_cfg, DirectMeshTerrainCfg):
@@ -391,6 +493,7 @@ class MixedMeshTerrainGenerator(PerSubTerrainSlopeThresholdGenerator):
         """Store step creases of stair tiles once the tile is placed in the world frame."""
         super()._add_sub_terrain(mesh, origin, row, col, sub_terrain_cfg)
         if isinstance(sub_terrain_cfg, terrain_gen.HfPyramidStairsTerrainCfg):
+            self.stair_treads[(int(row), int(col))] = self._last_stair_tread
             segments = _stairs_crease_segments(mesh)
             if segments is not None:
                 self._stair_outline_chunks.append(segments)

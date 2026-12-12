@@ -1,4 +1,4 @@
-"""Height-field generation backend and shared terrain configuration for the Go2 mixed task."""
+"""Height-field generation backend and shared terrain configuration for the mixed task."""
 
 from __future__ import annotations
 
@@ -538,6 +538,32 @@ def with_slope_threshold(sub_terrain_cfg, slope_threshold: float | None):
     return sub_terrain_cfg
 
 
+# v42: stair tread variation for the direct-mesh backend (terrain_mesh.py).
+# Fraction of stair tiles that get a uniform tread drawn from TREAD_RANGE_M
+# instead of the 0.30 m height-field tread (0.31 m quantized to 0.1 m cells).
+# The step count, step heights, first riser and spawn origin are unchanged,
+# so saved terrain curricula still validate; only the riser spacing and the
+# top platform width change. v40 MuJoCo climbs with 0.26 m treads failed at
+# mu 0.2-0.4 and 1.0-2.0 m/s where 0.31 m treads passed.
+# Isaac Lab's pyramid builder fits nine 0.30 m steps on the 7.9 m stair area
+# of a 9 m tile (2.5 m top platform), so with the 2.2 m platform floor of
+# terrain_mesh.py the longest tread is (7.3 - 2.2) / 16 = 0.319 m. The first
+# v42 smoke drew 0.326 m from a 0.25-0.35 m range and stopped; longer draws
+# are now clamped to the longest tread that fits and counted at startup.
+STAIR_TREAD_FRACTION = .60
+STAIR_TREAD_RANGE_M = (.25, .31)
+
+
+def with_tread_variation(sub_terrain_cfg, fraction: float = STAIR_TREAD_FRACTION,
+                         tread_range: tuple[float, float] = STAIR_TREAD_RANGE_M):
+    """Attach a per-tile tread variation to one pyramid-stair terrain."""
+    lo, hi = (float(value) for value in tread_range)
+    if not (0. <= float(fraction) <= 1. and 0. < lo <= hi):
+        raise ValueError("Tread variation needs 0 <= fraction <= 1 and 0 < low <= high")
+    sub_terrain_cfg.tread_variation = (float(fraction), lo, hi)
+    return sub_terrain_cfg
+
+
 def _height_field_with_origin(heights: np.ndarray, cfg) -> tuple[np.ndarray, np.ndarray]:
     """Attach a centered spawn origin to a raw height field for Isaac Lab 3.0."""
     center_x, center_y = (size // 2 for size in heights.shape)
@@ -631,22 +657,22 @@ MIXED_TERRAIN_CFG = ReferenceTerrainGeneratorCfg(
             RoughSlopeTerrainCfg(proportion=0.05),
             10.0,  # effectively disable slope correction for rough-slope terrain
         ),
-        "stairs_up": with_slope_threshold(
+        "stairs_up": with_slope_threshold(with_tread_variation(
             terrain_gen.HfInvertedPyramidStairsTerrainCfg(
                 proportion=0.25,
                 step_height_range=(0.05, 0.257),
                 step_width=0.31,
                 platform_width=3.0,
-            ),
+            )),
             0.25,  # preserve sharp stair edges with approximately 14.0-degree correction
         ),
-        "stairs_down": with_slope_threshold(
+        "stairs_down": with_slope_threshold(with_tread_variation(
             terrain_gen.HfPyramidStairsTerrainCfg(
                 proportion=0.10,
                 step_height_range=(0.05, 0.257),
                 step_width=0.31,
                 platform_width=3.0,
-            ),
+            )),
             0.25,  # preserve sharp stair edges with approximately 14.0-degree correction
         ),
         "obstacles": with_slope_threshold(

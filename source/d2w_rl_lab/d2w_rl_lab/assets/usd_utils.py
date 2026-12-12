@@ -1,4 +1,4 @@
-"""Shared visual branch utility, derived from wty-yy/d2w_rl_lab (MIT)."""
+"""MIT-licensed USD visual helper from the training revision in docs/licenses/D2W_NOTICE.md."""
 from __future__ import annotations
 
 def _deactivate_visual_branches(root_prim: Usd.Prim) -> int:

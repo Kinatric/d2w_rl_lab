@@ -1,186 +1,175 @@
-"""D2W support-aware relief of persistent wheel blockage at an ascending riser.
+"""Non-saturating support slip on stairs and slopes (v36).
 
-Reward-only candidate: no gait clock, action projection, extra actor input, or
-motor change. Constants are initial shaping scales, not safety certificates.
-Normal-force support is a conservative proxy: tangential wall support is not
-counted. Contact arrays may aggregate contacts for each ground shape.
+rolling_slip prices support slip with x/(1+x) per wheel at a 0.35 m/s scale
+and halves it on every non-flat tile, so a loaded wheel spinning at 1 m/s on a
+low-friction tread costs barely more than one sliding at 0.4 m/s. On low
+friction the learned stair gait therefore leans on traction it does not have
+(driving the tire into the riser edge) until the base contacts the stairs.
+
+This term adds a tail that keeps growing with the material-point slip speed
+of upward-supporting contacts on stair and slope tiles:
+
+* contact geometry follows rolling_slip: actual wheel-body velocity at the
+  sensed contact point, tangential to the contact normal, weighted by the
+  upward support force; vertical riser contacts carry no upward load;
+* a lifted wheel has no contact and costs nothing, so stepping a wheel onto
+  the next tread is never priced as slip;
+* turn requests are excluded (1 - turn_activation), leaving landing pivots
+  to the level-turn objectives; zero commands are included, since sliding
+  while parked on stairs is also a precursor of a fall;
+* per-wheel load ratio is capped at 2 so impact spikes stay bounded.
+
+It uses no friction value and no observation: the policy is asked not to
+spin or slide loaded wheels on stairs, which is friction-agnostic. The wheel
+friction is read only to split the diagnostic metrics at mu <= 0.3.
 """
 import math
-
 import torch
 
+from isaaclab.managers import ManagerTermBase
+from .rewards import _command, _wheel_contact_tensors, terrain_masks, turn_activation
+from .stair_yaw import stair_slope_surface
 
-def smooth(value, low, high):
-    t = ((value - low) / (high - low)).clamp(0., 1.)
-    return t.square() * (3. - 2. * t)
-
-
-def command_scope(command, upright, stairs, terminated):
-    """Forward ascent practice only; retain turn/reverse/recovery freedom."""
-    forward = smooth(command[:, 0], .05, .20)
-    straight = (1. - smooth(command[:, 1].abs(), .02, .10))
-    straight *= 1. - smooth(command[:, 2].abs(), .05, .20)
-    healthy = smooth(upright, math.cos(1.), .8) * (~terminated)
-    return forward * straight * healthy * stairs
+WHEEL_BODIES = ('FL_foot', 'FR_foot', 'RL_foot', 'RR_foot')
+LOAD_RATIO_CAP = 2.
 
 
-def ground_support(points, forces, up, reference_load):
-    """Ground-filtered upward normal load; a vertical wall is not support."""
-    finite = torch.isfinite(points).all(-1) & torch.isfinite(forces).all(-1)
-    force = torch.where(finite[..., None], forces, 0.)
-    magnitude = force.norm(dim=-1)
-    vertical = (force * up).sum(-1)
-    supporting = finite & (magnitude > 1.) & (vertical > .5 * magnitude)
-    weights = torch.where(supporting, vertical, 0.)
-    load = weights.sum(-1)
-    surface = (torch.nan_to_num(points[..., 2]) * weights).sum(-1)
-    surface /= load.clamp_min(1.e-8)
-    # At least 10% of a nominal quarter-weight distinguishes real support from
-    # a marginal touch; this is a training label, not a support-polygon proof.
-    bearing = load > (.1 * reference_load[:, None]).clamp_min(1.)
-    wall = (force - vertical[..., None] * up).norm(dim=-1)
-    wall = (wall - .6 * vertical.abs()).clamp_min(0.).sum(-1)
-    return load, bearing, surface, wall
+def support_slip_tail_math(body_pos, linear, angular, points, forces, up, reference, scale):
+    """Load-weighted slip tail of upward-supporting wheel contacts.
 
-
-def higher_tread_ahead(center, ground, rays, direction, ground_valid):
-    """Per-wheel higher tread within 20 cm; no cross-leg symmetry assumption.
-
-    The nearest higher sample is used rather than the highest distant sample.
-    Sparse scans can miss a riser; missing/invalid geometry disables the term.
+    body_pos/linear/angular: [N,4,3] wheel-body frames in world coordinates.
+    points/forces: [N,4,F,3] sensed contact points and normal forces.
+    up: [3] unit vertical; reference: [N] nominal per-wheel load (m g / 4).
+    Returns (cost [N], load-weighted mean slip speed [N], supported [N]).
     """
-    finite = torch.isfinite(rays).all(-1)
-    safe = torch.where(finite[..., None], rays, 0.)
-    delta = safe[:, None, :, :2] - center[:, :, None, :2]
-    along = (delta * direction[:, None, None, :2]).sum(-1)
-    lateral = (-delta[..., 0] * direction[:, None, None, 1]
-               + delta[..., 1] * direction[:, None, None, 0])
-    rise = safe[:, None, :, 2] - ground[:, :, None]
-    nearby = finite[:, None, :] & (along > .025) & (along < .20)
-    nearby &= (lateral.abs() < .09) & (rise > .03) & (rise < .30)
-    nearby &= ground_valid[:, :, None]
-    distance, index = along.masked_fill(~nearby, float('inf')).min(-1)
-    present = nearby.any(-1)
-    height = safe[:, :, 2].gather(1, index)
-    return present, torch.where(present, height, ground), distance
+    if scale <= 0.:
+        raise ValueError('Stair traction scale must be positive.')
+    valid = torch.isfinite(points).all(-1) & torch.isfinite(forces).all(-1)
+    f = torch.where(valid[..., None], forces, 0.)
+    magnitude = f.norm(dim=-1)
+    active = valid & (magnitude > 1.)
+    normal = f / magnitude[..., None].clamp_min(1.e-8)
+    vertical = (normal * up).sum(-1)
+    upward = torch.where(active & (vertical > 0.), magnitude * vertical.clamp_min(0.), 0.)
+    point = torch.where(active[..., None], points, body_pos[..., None, :])
+    velocity = linear[..., None, :] + torch.cross(
+        angular[..., None, :].expand_as(point), point - body_pos[..., None, :], dim=-1)
+    tangent = velocity - (velocity * normal).sum(-1, keepdim=True) * normal
+    slip_sq = tangent.square().sum(-1)
+    x = slip_sq / (scale * scale)
+    # Quadratic for small slip, linear at large slip: never saturates.
+    tail = 2. * x / (torch.sqrt(1. + x) + 1.)
+    wheel_load = upward.sum(-1)
+    per_wheel = (tail * upward).sum(-1) / wheel_load.clamp_min(1.)
+    load_ratio = (wheel_load / reference[:, None].clamp_min(1.)).clamp_max(LOAD_RATIO_CAP)
+    cost = (load_ratio * per_wheel).mean(-1)
+    total = wheel_load.sum(-1)
+    slip_speed = (torch.sqrt(slip_sq) * upward).sum(dim=(1, 2)) / total.clamp_min(1.)
+    return cost, slip_speed, total > 1.
 
 
-def restep_cost(command, forward_velocity, obstacle, active, wheel_slip,
-                wall, load, reference_load, bearing, gate, valid,
-                previous_age, dt):
-    """Discourage continued loaded pushing/spinning only when unloading is viable.
+class StairTraction(ManagerTermBase):
+    """Support slip tail on stair/slope tiles outside turn requests."""
 
-    Unloading reduces this cost monotonically. It earns no positive reward;
-    unchanged verified supported-placement terms reward actual stair progress.
-    The same-pair condition releases this cost when the counterpart loses
-    support. It cannot guarantee against simultaneous lift on the next step,
-    and does not force the next side or prohibit corrective re-steps.
-    """
-    if dt <= 0.:
-        raise ValueError('dt must be positive')
-    others = bearing.sum(-1, keepdim=True) - bearing.to(torch.long)
-    counterpart = bearing[:, [1, 0, 3, 2]]
-    can_unload = (others >= 2) & counterpart
-    stalled = 1. - smooth(forward_velocity / command[:, 0].clamp_min(.1), .25, .75)
-    loaded = smooth(load, .1 * reference_load[:, None], .6 * reference_load[:, None])
-    wall_signal = smooth(wall, .15 * reference_load[:, None], .6 * reference_load[:, None])
-    # contact_quality returns bounded material-point tangential slip. Preserve
-    # that physical signal; never substitute wheel-center speed or raw R*omega.
-    evidence = torch.maximum(wall_signal, wheel_slip.clamp(0., 1.))
-    blocked = obstacle & active & (loaded > 0.) & (evidence > 1.e-6)
-    legal = valid[:, None] & (gate[:, None] > 0.) & (stalled[:, None] > 0.)
-    old = torch.zeros_like(load) if previous_age is None else previous_age.clamp(0., .4)
-    # Learn persistence from wheel blockage, independently of whether unloading
-    # is safe in this exact sample. Brief contact dropouts decay the evidence
-    # instead of erasing it; at most .8 s without new evidence clears it fully.
-    age = torch.where(blocked, old + dt, old - .5 * dt).clamp(0., .4)
-    age = torch.where(legal, age, 0.)
-    context = blocked & can_unload & legal
-    # Time-based rather than frame-count based; invalid/reset/unsafe boundaries
-    # still clear immediately. The timer itself never produces a reward or cost.
-    persistence = smooth(age, .12, .40)
-    per_wheel = gate[:, None] * stalled[:, None] * loaded * evidence * persistence
-    per_wheel = torch.where(context, per_wheel, 0.)
-    # Fixed four-wheel normalization avoids rewarding dilution by extra contacts.
-    value = per_wheel.mean(-1)
-    return value, age, dict(can_unload=can_unload, context=context, blocked=blocked,
-                           loaded=loaded, evidence=evidence, per_wheel=per_wheel,
-                           stalled=stalled, persistence=persistence)
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        asset = cfg.params['asset_cfg']
+        self._name = asset.name
+        self._sensor_names = tuple(cfg.params['sensor_names'])
+        robot = env.scene[self._name]
+        self._body_ids = (list(range(len(robot.body_names)))[asset.body_ids]
+                          if isinstance(asset.body_ids, slice) else list(asset.body_ids))
+        self._body_names = [robot.body_names[i] for i in self._body_ids]
+        if tuple(self._body_names) != WHEEL_BODIES:
+            raise ValueError('Stair traction requires the four canonical wheel bodies in order')
+        self._params = (float(cfg.params.get('scale', .15)), int(cfg.params.get('ramp_updates', 1000)))
+        scale, ramp_updates = self._params
+        if not math.isfinite(scale) or scale <= 0. or ramp_updates < 0:
+            raise ValueError('Stair traction needs scale > 0 and ramp >= 0')
+        self._dt = float(env.step_dt)
+        self._origin_step = 0
+        self._ramp_steps = 0
+        # Until the runner binds the objective origin, ramp from step zero.
+        steps = int(getattr(env.cfg.commands.base_velocity, 'num_steps_per_iter', 24))
+        self.bind_schedule(0, steps)
+        self._last_step = None
+        self._last_value = torch.zeros(env.num_envs, device=env.device)
+        self._metrics = None
 
+    def bind_schedule(self, origin_update, steps_per_update):
+        """Start the weight ramp at the first PPO update of this objective."""
+        origin_update, steps_per_update = int(origin_update), int(steps_per_update)
+        if steps_per_update < 1 or origin_update < 0:
+            raise ValueError('Stair traction schedule needs a nonnegative origin and positive rollout length')
+        self._origin_step = origin_update * steps_per_update
+        self._ramp_steps = self._params[1] * steps_per_update
 
-def reward(env, asset_cfg, sensor_cfg):
-    """Read true contact-point kinematics once at each reward boundary."""
-    from isaaclab.utils.math import quat_apply
-    from d2w_rl_lab.utils.terrains import get_terrain_masks
-    from .rollclimb import contact_quality
+    def ramp(self, step):
+        if self._ramp_steps <= 0:
+            return 1.
+        return min(max((step - self._origin_step) / self._ramp_steps, 0.), 1.)
 
-    step = int(env.common_step_counter)
-    old = getattr(env, '_d2w_traction_state', None)
-    if old is not None and old['step'] == step:
-        return old['value']
-    robot = env.scene[asset_cfg.name]
-    sensor = env.scene.sensors[sensor_cfg.name]
-    ids, sensor_ids = asset_cfg.body_ids, sensor_cfg.body_ids
-    command = env.command_manager.get_command('base_velocity')
-    episode = env.episode_length_buf.clone()
-    points = sensor.data.contact_pos_w.torch[:, sensor_ids]
-    forces = sensor.data.normal_force_matrix_w.torch[:, sensor_ids]
-    gravity = command.new_tensor(env.cfg.sim.gravity)
-    up = -gravity / gravity.norm().clamp_min(1.e-8)
-    reference = robot.data.body_mass.torch.sum(-1) * gravity.norm() / 4.
-    active, _, slip = contact_quality(
-        robot.data.body_pos_w.torch[:, ids], robot.data.body_link_lin_vel_w.torch[:, ids],
-        robot.data.body_link_ang_vel_w.torch[:, ids], points, forces, up)
-    load, bearing, surface, wall = ground_support(points, forces, up, reference)
-    quat = robot.data.body_quat_w.torch[:, ids]
-    offset = command.new_zeros(env.num_envs, 4, 3)
-    offset[:, :, 1] = command.new_tensor([1., -1., 1., -1.]) * .0455
-    center = robot.data.body_pos_w.torch[:, ids] + quat_apply(quat, offset)
-    direction = command.new_zeros(env.num_envs, 3)
-    direction[:, 0] = 1.
-    direction = quat_apply(robot.data.root_quat_w.torch, direction)
-    direction[:, 2] = 0.
-    direction /= direction.norm(dim=-1, keepdim=True).clamp_min(1.e-8)
-    obstacle, ahead, distance = higher_tread_ahead(
-        center, surface, env.scene.sensors['height_scanner'].data.ray_hits_w.torch,
-        direction, bearing)
-    masks = get_terrain_masks(env)
-    zero = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-    stairs = masks.get('stairs_up', zero) | masks.get('stairs_down', zero)
-    gate = command_scope(command, -robot.data.projected_gravity_b.torch[:, 2],
-                         stairs, env.termination_manager.terminated)
-    valid = torch.zeros_like(episode, dtype=torch.bool)
-    if old is not None:
-        valid = (episode == old['episode'] + 1) & (episode > 1) & (step == old['step'] + 1)
-        valid &= (command - old['command']).abs().amax(-1) < 1.e-5
-        valid &= (direction * old['direction']).sum(-1) > .866
-    value, age, diagnostics = restep_cost(
-        command, robot.data.root_lin_vel_b.torch[:, 0], obstacle, active, slip,
-        wall, load, reference, bearing, gate, valid,
-        None if old is None else old['age'], env.step_dt)
-    # Shared current geometry for optional task tracking refinements. This is
-    # reward bookkeeping only and deliberately calls no other stateful reward.
-    unresolved = obstacle.any(-1) & (bearing.sum(-1) >= 2)
-    env._d2w_traction_state = dict(
-        step=step, episode=episode, command=command.detach().clone(),
-        direction=direction.detach().clone(), age=age.detach().clone(),
-        value=value, gate=gate.detach(), obstacle=obstacle.detach(),
-        scope=(gate[:, None] * obstacle).detach(),
-        unresolved_ahead=unresolved.detach(),
-        slip=slip.detach(), wall=wall.detach(), load=load.detach(),
-        ahead=ahead.detach(), distance=distance.detach(), bearing=bearing.detach(),
-        **{k: v.detach() for k, v in diagnostics.items()})
-    return value
+    def reset(self, env_ids=None):
+        self._last_value[slice(None) if env_ids is None else env_ids] = 0.
+
+    def _register_metrics(self, env):
+        # Published as episode means by CommandTerm.reset, then zeroed. Mean
+        # support slip speed = slip_m / exposure_s per group. The flat group
+        # is logged only (no reward): nearly no true slip happens there outside
+        # turns, so it measures the contact-point noise floor of the estimate.
+        term = env.command_manager.get_term('base_velocity')
+        if not hasattr(term, 'metrics'):
+            return
+        self._metrics = {}
+        for group in ('stair_lowmu', 'stair_highmu', 'flat'):
+            for name in ('exposure_s', 'slip_m', 'cost'):
+                key = f'traction_{group}_{name}'
+                self._metrics[key] = torch.zeros_like(self._last_value)
+                term.metrics[key] = self._metrics[key]
+
+    @torch.no_grad()
+    def __call__(self, env, asset_cfg, sensor_names, scale=.15, ramp_updates=1000):
+        if (asset_cfg.name != self._name or tuple(sensor_names) != self._sensor_names
+                or (float(scale), int(ramp_updates)) != self._params):
+            raise ValueError('Stair traction parameters cannot change during training')
+        step = int(env.common_step_counter)
+        if step == self._last_step:
+            return self._last_value.clone()
+        robot = env.scene[self._name]
+        ids = self._body_ids
+        points, forces = _wheel_contact_tensors(env, self._body_names, sensor_names)
+        command = _command(env)
+        gravity = command.new_tensor(env.cfg.sim.gravity)
+        up = -gravity / gravity.norm().clamp_min(1.e-8)
+        reference = robot.data.body_mass.torch.sum(-1) * gravity.norm() / 4.
+        cost, slip_speed, supported = support_slip_tail_math(
+            robot.data.body_pos_w.torch[:, ids], robot.data.body_link_lin_vel_w.torch[:, ids],
+            robot.data.body_link_ang_vel_w.torch[:, ids], points, forces, up, reference, self._params[0])
+        flat, stairs = terrain_masks(env)
+        straight = 1. - turn_activation(command)
+        gate = stair_slope_surface(env, stairs) * straight
+        # Nonfinite state propagates so the rollout finite-value checks see it.
+        value = self.ramp(step) * gate * cost
+
+        if self._metrics is None:
+            self._register_metrics(env)
+        if self._metrics is not None:
+            finite = (torch.isfinite(cost) & torch.isfinite(slip_speed)
+                      & torch.isfinite(straight) & supported)
+            mu = getattr(env, 'd2w_wheel_mu', None)
+            low = (mu <= .3) if mu is not None else torch.zeros_like(supported)
+            safe_speed = torch.where(finite, slip_speed, 0.)
+            safe_cost = torch.where(finite, cost, 0.)
+            stair_weight = torch.where(finite, gate, 0.) * self._dt
+            flat_weight = torch.where(finite, flat * straight, 0.) * self._dt
+            for group, w in (('stair_lowmu', stair_weight * low), ('stair_highmu', stair_weight * ~low),
+                             ('flat', flat_weight)):
+                self._metrics[f'traction_{group}_exposure_s'].add_(w)
+                self._metrics[f'traction_{group}_slip_m'].add_(w * safe_speed)
+                self._metrics[f'traction_{group}_cost'].add_(w * safe_cost)
+        self._last_step = step
+        self._last_value = value
+        return value.clone()
 
 
-def configure(cfg):
-    """Replace overlapping approach costs while retaining supported placements."""
-    from isaaclab.managers import RewardTermCfg, SceneEntityCfg
-
-    for name in ('stair_blockage', 'stair_unload', 'stair_swing_clearance', 'stair_pair_lag'):
-        setattr(cfg.rewards, name, None)
-    wheels = ['FL_foot', 'FR_foot', 'RL_foot', 'RR_foot']
-    cfg.rewards.stair_restep = RewardTermCfg(func=reward, weight=-.12, params=dict(
-        asset_cfg=SceneEntityCfg('robot', body_names=wheels, preserve_order=True),
-        sensor_cfg=SceneEntityCfg('stair_contacts', body_names=wheels, preserve_order=True)))
-    return cfg
+__all__ = ['StairTraction', 'support_slip_tail_math']

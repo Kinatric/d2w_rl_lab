@@ -105,6 +105,9 @@ class Logger:
                 self.ep_extras.append(extras["episode"])
             elif "log" in extras:
                 self.ep_extras.append(extras["log"])
+            # External recovery can reset another batch after ordinary
+            # same-step resets. Preserve its explicit curriculum denominators.
+            self.ep_extras.extend(extras.get("reset_log_batches", ()))
 
             # Update rewards and episode length
             self.cur_reward_sum += rewards
@@ -130,7 +133,7 @@ class Logger:
         self,
         it: int,
         start_it: int,
-        total_it: int,
+        total_it: int | None,
         collect_time: float,
         learn_time: float,
         loss_dict: dict,
@@ -150,6 +153,8 @@ class Logger:
         self.tot_time += iteration_time
 
         metrics: dict[str, float | int | torch.Tensor] = {}
+        reductions = {}
+        weights = {}
 
         # Reduce environment metrics immediately so full per-environment tensors
         # are not retained across the multi-iteration averaging window.
@@ -160,6 +165,21 @@ class Logger:
             keys = dict.fromkeys(key for ep_info in self.ep_extras for key in ep_info)
             for key in keys:
                 info_values = []
+                info_weights = []
+                count_key = None
+                is_episode_reward = key.startswith("Episode_Reward/")
+                reward_count_key = "Episode_Reward/completed_count"
+                if is_episode_reward and key != reward_count_key:
+                    count_key = reward_count_key
+                if key.startswith("Curriculum/terrain_levels/"):
+                    denominator = {
+                        "tracking_ratio": "tracking_valid_count",
+                        "failure_fraction": "completed_count",
+                        "promotion_fraction": "completed_count",
+                        "demotion_fraction": "completed_count",
+                    }.get(key.rsplit("/", 1)[-1])
+                    if denominator is not None:
+                        count_key = key.rsplit("/", 1)[0] + "/" + denominator
                 for ep_info in self.ep_extras:
                     if key not in ep_info:
                         continue
@@ -168,7 +188,31 @@ class Logger:
                         value = value.to(self.device)
                     else:
                         value = torch.as_tensor(value, device=self.device)
-                    info_values.append(value.reshape(-1))
+                    if value.numel():
+                        if key == reward_count_key:
+                            if (value.numel() != 1 or not torch.isfinite(value).all()
+                                    or (value < 0).any() or (value != value.floor()).any()):
+                                raise ValueError(f"Reward sample count {key!r} must be a finite nonnegative integer scalar.")
+                        if count_key is not None:
+                            # Manager logs expose scalar means. Their explicit
+                            # denominator preserves episode weighting across
+                            # uneven reset batches and logging windows.
+                            if count_key not in ep_info or value.numel() != 1:
+                                raise ValueError(f"Episode metric {key!r} requires a scalar mean and {count_key!r}.")
+                            count = torch.as_tensor(ep_info[count_key], device=self.device, dtype=torch.float32)
+                            if count.numel() != 1:
+                                raise ValueError(f"Episode sample count {count_key!r} must be scalar.")
+                            if is_episode_reward:
+                                if (not torch.isfinite(count).all() or (count < 0).any()
+                                        or (count != count.floor()).any()):
+                                    raise ValueError(f"Reward sample count {count_key!r} must be a finite nonnegative integer scalar.")
+                                # A cold/admin reset supplies no reward sample.
+                                # Skip before multiplication: NaN * 0 is NaN.
+                                if count.item() == 0:
+                                    continue
+                            value = value * count
+                            info_weights.append(count.reshape(-1))
+                        info_values.append(value.reshape(-1))
                 if not info_values:
                     continue
                 if key.startswith("Curriculum/terrain_levels/"):
@@ -183,7 +227,23 @@ class Logger:
                 else:
                     tag = "Episode/" + key
                     label = f"Mean episode {key}:"
-                metrics[tag] = torch.cat(info_values).mean()
+                values = torch.cat(info_values)
+                if (key.startswith("Curriculum/terrain_levels/") and key.endswith("_count")) or key == reward_count_key:
+                    # Counts are counts across reset batches and log windows.
+                    metrics[tag] = values.sum()
+                    reductions[tag] = "sum"
+                elif count_key is not None:
+                    # Weight both reset batches and subsequent log windows
+                    # by actual completed episodes, not by reset frequency.
+                    count = torch.cat(info_weights).sum()
+                    weights[tag] = count.item()
+                    metrics[tag] = values.sum() / count
+                elif key.startswith("Curriculum/terrain_levels/"):
+                    # Population snapshots are averaged over observations.
+                    metrics[tag] = values.float().mean()
+                    weights[tag] = values.numel()
+                else:
+                    metrics[tag] = values.mean()
                 self._extra_metric_labels[tag] = label
         self.ep_extras.clear()
 
@@ -206,18 +266,21 @@ class Logger:
                 metrics[f"Train/mean_{name}_reward"] = statistics.mean(self.group_rewbuffers[name])
                 metrics[f"Train/mean_{name}_episode_length"] = statistics.mean(self.group_lenbuffers[name])
 
-        reductions = {tag: "max" for tag in metrics if tag.endswith("/max_level_reached")}
-        self.metric_averager.update(metrics, reductions=reductions)
+        reductions.update({tag: "max" for tag in metrics if tag.endswith("/max_level_reached")})
+        self.metric_averager.update(metrics, reductions=reductions, weights=weights)
 
         # Keep the conventional zero-based first point without consuming the
         # first averaging window. The write at step ``log_interval`` below
         # still averages iterations 0 through ``log_interval - 1``.
         if start_it == 0 and it == 1:
             for tag, value in metrics.items():
-                self.writer.add_scalar(tag, value, 0)
+                # A count belongs to exactly one non-overlapping log window;
+                # duplicating it at the cosmetic step-0 point double-counts it.
+                if reductions.get(tag) != "sum":
+                    self.writer.add_scalar(tag, value, 0)
 
         done_it = it - start_it
-        should_write = done_it % self.log_interval == 0 or it >= total_it
+        should_write = done_it % self.log_interval == 0 or (total_it is not None and it >= total_it)
         if should_write:
             averaged_metrics = self.metric_averager.mean_and_reset()
             for tag, value in averaged_metrics.items():
@@ -255,7 +318,8 @@ class Logger:
         # Console output reports every iteration; log_interval only controls
         # persistent logging (TensorBoard, W&B, or SwanLab).
         log_string = f"""{"#" * width}\n"""
-        log_string += f"""\033[1m{f" Learning iteration {it}/{total_it} ".center(width)}\033[0m \n\n"""
+        title = f" Learning iteration {it} " if total_it is None else f" Learning iteration {it}/{total_it} "
+        log_string += f"""\033[1m{title.center(width)}\033[0m \n\n"""
         run_name = self.cfg.get("run_name")
         log_string += f"""{"Run name:":>{pad}} {run_name}\n""" if run_name else ""
         log_string += (
@@ -293,13 +357,12 @@ class Logger:
         if not print_minimal:
             log_string += extras_string
 
-        remaining_it = total_it - start_it - done_it
-        eta = self.tot_time / done_it * remaining_it
+        eta = None if total_it is None else self.tot_time / done_it * (total_it - it)
         log_string += (
             f"""{"-" * width}\n"""
             f"""{"Iteration time:":>{pad}} {iteration_time:.2f}s\n"""
             f"""{"Time elapsed:":>{pad}} {_format_duration(self.tot_time)}\n"""
-            f"""{"ETA:":>{pad}} {_format_duration(eta)}\n"""
+            f"""{"ETA:":>{pad}} {'open-ended' if eta is None else _format_duration(eta)}\n"""
         )
         print(log_string)
 

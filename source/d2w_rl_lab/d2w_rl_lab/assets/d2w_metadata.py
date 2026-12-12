@@ -16,22 +16,136 @@ import numpy as np
 
 D2W_CANONICAL_JOINT_ORDER = ('FL_hip_joint', 'FL_thigh_joint', 'FL_calf_joint', 'FL_foot_joint', 'FR_hip_joint', 'FR_thigh_joint', 'FR_calf_joint', 'FR_foot_joint', 'RL_hip_joint', 'RL_thigh_joint', 'RL_calf_joint', 'RL_foot_joint', 'RR_hip_joint', 'RR_thigh_joint', 'RR_calf_joint', 'RR_foot_joint')
 D2W_LEG_JOINT_ORDER = ('FL_hip_joint', 'FL_thigh_joint', 'FL_calf_joint', 'FR_hip_joint', 'FR_thigh_joint', 'FR_calf_joint', 'RL_hip_joint', 'RL_thigh_joint', 'RL_calf_joint', 'RR_hip_joint', 'RR_thigh_joint', 'RR_calf_joint')
+D2W_HIP_JOINT_ORDER = ('FL_hip_joint', 'FR_hip_joint', 'RL_hip_joint', 'RR_hip_joint')
 D2W_WHEEL_JOINT_ORDER = ('FL_foot_joint', 'FR_foot_joint', 'RL_foot_joint', 'RR_foot_joint')
 D2W_FIXED_FOOT_JOINTS = ()
 D2W_FIXSTAND_JOINT_POSITIONS = dict(zip(D2W_CANONICAL_JOINT_ORDER, (0., .8, -1.5, 0.) * 4, strict=True))
-# Shared training reference: Go2W leg axes verified against the D2W URDF.
+# Shared training reference: zero hip aligns the wheel axles with body +Y.
+# The former mirrored nonzero hip offsets narrowed the D2W wheel track.
 # RL reset/action/observation offsets and zero-command pose rewards use this
 # same mapping. The separate FixStand calibration pose above is unchanged.
-D2W_TRAINING_JOINT_POSITIONS = dict(zip(D2W_CANONICAL_JOINT_ORDER, [
-    -0.1, 0.8, -1.5, 0.0, 0.1, 0.8, -1.5, 0.0,
-    -0.1, 0.8, -1.5, 0.0, 0.1, 0.8, -1.5, 0.0,
-], strict=True))
+D2W_TRAINING_JOINT_POSITIONS = dict(zip(D2W_CANONICAL_JOINT_ORDER, (0., .8, -1.5, 0.) * 4, strict=True))
 D2W_RL_DEFAULT_JOINT_POSITIONS = D2W_TRAINING_JOINT_POSITIONS
 # Explicit RL reward target; independent of FixStand FK and spawn clearance.
 D2W_RL_STANDING_HEIGHT_M = 0.40
+# Engineering posture bands, not identified hardware limits or paper optima.
+D2W_HIP_POSTURE_DEADBAND_RAD = .06
+D2W_FLAT_HEIGHT_RANGE_M = (.38, .42)
+D2W_ROUGH_HEIGHT_RANGE_M = (.38, .46)  # v41: lower bound 0.34 -> 0.38 (stairs, slopes, rough)
+# Training angular limits are specified in degrees below and stored in radians.
+# Wheels remain continuous. Actuator torque and speed limits come from the motor configuration.
+D2W_TRAINING_JOINT_LIMITS = {
+    name: tuple(math.radians(x) for x in (
+        (-60., 60.) if '_hip_' in name else
+        (-156., -48.) if '_calf_' in name else
+        (-90., 200.) if name.startswith('F') else (-30., 260.)
+    )) for name in D2W_LEG_JOINT_ORDER
+}
+D2W_SOFT_LIMIT_FACTOR = 0.9
+D2W_TRAINING_CONTRACT = 'go2w_single_policy_posture_v1'
+
+
+def d2w_training_scene_contract(
+    *, physics_dt, decimation, spawn_height_m, default_joint_positions,
+    action_scale, processed_action_clip, wheel_target_speed_limit,
+):
+    """Describe the effective training scene without importing a simulator.
+
+    The validated source runtime retains its original joint limits. Export the
+    overrides as explicit data so a separate simulator can detect this gap.
+    Action/default values come from the caller's resolved configuration, not
+    from a second assumed deployment configuration.
+    """
+    def expand(value, label):
+        if not isinstance(value, dict):
+            return [value for _ in D2W_CANONICAL_JOINT_ORDER]
+        result = []
+        for name in D2W_CANONICAL_JOINT_ORDER:
+            matches = [v for pattern, v in value.items() if re.fullmatch(pattern, name)]
+            if len(matches) != 1:
+                raise ValueError(f'{label} must match {name} exactly once, got {len(matches)}')
+            result.append(matches[0])
+        return result
+
+    dt, steps = float(physics_dt), int(decimation)
+    wheel_limit = float(wheel_target_speed_limit)
+    spawn_height = float(spawn_height_m)
+    if not math.isfinite(dt) or dt <= 0 or steps < 1 or steps != decimation:
+        raise ValueError('D2W export requires a positive physics dt and integer decimation')
+    if not math.isfinite(wheel_limit) or wheel_limit <= 0 or not math.isfinite(spawn_height):
+        raise ValueError('D2W export contains an invalid wheel target limit or spawn height')
+    defaults = [float(x) for x in expand(default_joint_positions, 'default_joint_positions')]
+    scales = [float(x) for x in expand(action_scale, 'action_scale')]
+    clips = [[float(x) for x in bounds] for bounds in expand(processed_action_clip, 'processed_action_clip')]
+    if not all(math.isfinite(x) for x in defaults + scales):
+        raise ValueError('D2W export contains non-finite defaults or action scales')
+    if any(len(bounds) != 2 or not all(math.isfinite(x) for x in bounds) or bounds[0] >= bounds[1] for bounds in clips):
+        raise ValueError('D2W export contains invalid processed action clipping bounds')
+
+    hard_limits, soft_limits = [], []
+    for name in D2W_CANONICAL_JOINT_ORDER:
+        bounds = D2W_TRAINING_JOINT_LIMITS.get(name)
+        if bounds is None:
+            hard_limits.append(None)
+            soft_limits.append(None)
+        else:
+            low, high = bounds
+            middle, half = (low + high) * .5, (high - low) * .5 * D2W_SOFT_LIMIT_FACTOR
+            hard_limits.append([low, high])
+            soft_limits.append([middle - half, middle + half])
+
+    return {
+        'schema': 'd2w.training_scene.v1',
+        'training_contract': D2W_TRAINING_CONTRACT,
+        'joint_order': list(D2W_CANONICAL_JOINT_ORDER),
+        'position_limits': {
+            'unit': 'radian', 'hard': hard_limits, 'soft': soft_limits,
+            'soft_limit_factor': D2W_SOFT_LIMIT_FACTOR,
+            'continuous': [name in D2W_WHEEL_JOINT_ORDER for name in D2W_CANONICAL_JOINT_ORDER],
+            'application': 'transient_training_scene_usd_override',
+            'source_runtime_contains_overrides': False,
+            'hardware_range_verified': False,
+        },
+        'control': {'physics_dt': dt, 'decimation': steps, 'policy_dt': dt * steps},
+        'height': {
+            'flat_reference_m': D2W_RL_STANDING_HEIGHT_M,
+            'flat_range_m': list(D2W_FLAT_HEIGHT_RANGE_M),
+            'rough_range_m': list(D2W_ROUGH_HEIGHT_RANGE_M),
+            'spawn_base_height_m': spawn_height,
+            'reference_frame': 'base_link_z_minus_mean_valid_local_terrain_ray_z',
+            'reference_applies_to': 'terrain_specific_soft_reward_bands',
+        },
+        'hip_posture': {
+            'joint_order': list(D2W_HIP_JOINT_ORDER),
+            'nominal_positions_rad': [defaults[D2W_CANONICAL_JOINT_ORDER.index(name)] for name in D2W_HIP_JOINT_ORDER],
+            'reward_position_range_rad': [-D2W_HIP_POSTURE_DEADBAND_RAD, D2W_HIP_POSTURE_DEADBAND_RAD],
+            'constraint': 'soft_reward_band_not_joint_limit',
+        },
+        'action_interface': {
+            'modes': ['velocity' if name in D2W_WHEEL_JOINT_ORDER else 'position' for name in D2W_CANONICAL_JOINT_ORDER],
+            'default_joint_positions_rad': defaults,
+            'scale': scales,
+            'processed_leg_position_clip_rad': [None if name in D2W_WHEEL_JOINT_ORDER else bound for name, bound in zip(D2W_CANONICAL_JOINT_ORDER, clips, strict=True)],
+            'wheel_target_speed_limit_rad_s': wheel_limit,
+            'leg_targets_clipped_to_joint_limits': False,
+            'leg_target_formula': 'clamp(default_joint_position + action_scale * raw_action, processed_leg_position_clip_rad)',
+            'wheel_target_formula': 'clamp(action_scale * raw_action, -wheel_target_speed_limit, wheel_target_speed_limit)',
+        },
+    }
+
 # PD baseline from D2W gait training P51B (2026-10-22), not a motor identification.
-D2W_LEG_KP = 30.0
-D2W_LEG_KD = 2.0
+# Fixed policy PD, matching the user's sim2sim POLICY profile.
+# Per-joint dictionaries are resolved in the canonical articulation order.
+D2W_LEG_KP = {
+    f'{leg}_{kind}_joint': gain
+    for leg in ('FL', 'FR', 'RL', 'RR')
+    for kind, gain in (('hip', 25.0), ('thigh', 30.0), ('calf', 27.0))
+}
+D2W_LEG_KD = {
+    f'{leg}_{kind}_joint': gain
+    for leg in ('FL', 'FR', 'RL', 'RR')
+    for kind, gain in (('hip', 2.0), ('thigh', 2.0), ('calf', 1.5))
+}
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MASS_METHOD = "preserve_source_urdf_mass_com_inertia"

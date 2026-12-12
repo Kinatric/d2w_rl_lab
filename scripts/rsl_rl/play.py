@@ -70,6 +70,8 @@ if args_cli.video:
 import d2w_rl_lab.tasks  # ruff: ignore[unused-import]
 import gymnasium as gym
 from d2w_rl_lab.utils.parser_cfg import parse_env_cfg
+from d2w_rl_lab.assets.d2w_metadata import d2w_training_scene_contract
+from d2w_rl_lab.assets.d2w_wheel_motor import load_wheel_motor_spec
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab_newton.physics import NewtonCfg
 from isaaclab_tasks.utils import get_checkpoint_path
@@ -183,8 +185,10 @@ def play(env_cfg, agent_cfg, resume_path: str) -> None:
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner_class = resolve_callable(agent_cfg.class_name)
-        runner: BaseRunner = runner_class(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-        runner.load(resume_path)
+        runner: BaseRunner = runner_class(
+            env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device, inference_only=True
+        )
+        runner.load(resume_path, load_optimizer=False, map_location="cpu")
 
         # obtain the trained policy for inference
         policy = runner.get_inference_policy(device=env.unwrapped.device)
@@ -225,6 +229,15 @@ def play(env_cfg, agent_cfg, resume_path: str) -> None:
             num_actor_obs=int(current_obs["policy"].shape[-1]),
             num_actions=env.num_actions,
             control_dt=dt,
+            robot_contract=d2w_training_scene_contract(
+                physics_dt=env_cfg.sim.dt,
+                decimation=env_cfg.decimation,
+                spawn_height_m=env_cfg.scene.robot.init_state.pos[2],
+                default_joint_positions=env_cfg.scene.robot.init_state.joint_pos,
+                action_scale=env_cfg.actions.joint_pos.scale,
+                processed_action_clip=env_cfg.actions.joint_pos.clip,
+                wheel_target_speed_limit=load_wheel_motor_spec().target_speed_rad_s,
+            ),
         )
         print(f"[INFO]: Exported model configuration to: {config_path}")
 

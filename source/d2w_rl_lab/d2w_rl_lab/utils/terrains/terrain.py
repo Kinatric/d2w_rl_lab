@@ -140,12 +140,22 @@ def get_terrain_position_lookup(env: ManagerBasedEnv) -> TerrainPositionLookup |
 
 
 def get_terrain_masks(env: ManagerBasedEnv) -> dict[str, torch.Tensor]:
-    """Return terrain masks from each robot's current base world position."""
+    """Return terrain categories, including the flat border outside the grid.
+
+    The command sampler already uses flat-terrain limits for lookup ID ``-1``.
+    Match that convention for reward gates so leaving the generated grid does
+    not disable height/stance constraints or relax the flat stability terms.
+    Nonfinite positions are not valid border samples.
+    """
     lookup = get_terrain_position_lookup(env)
     if lookup is None:
         return {}
-    terrain_ids = lookup.query(env.scene["robot"].data.root_pos_w.torch)
-    return {name: terrain_ids == index for index, name in enumerate(lookup.names)}
+    positions = env.scene["robot"].data.root_pos_w.torch
+    terrain_ids = lookup.query(positions)
+    masks = {name: terrain_ids == index for index, name in enumerate(lookup.names)}
+    border = (terrain_ids == -1) & torch.isfinite(positions).all(dim=-1)
+    masks["flat"] = masks.get("flat", torch.zeros_like(border)) | border
+    return masks
 
 
 def get_assigned_terrain_masks(env: ManagerBasedEnv) -> dict[str, torch.Tensor]:

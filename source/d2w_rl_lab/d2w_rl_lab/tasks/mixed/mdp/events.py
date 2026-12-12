@@ -1,4 +1,4 @@
-"""Custom domain-randomization events for the Go2 mixed-terrain task."""
+"""Custom domain-randomization events for the mixed-terrain task."""
 
 from __future__ import annotations
 

@@ -1,10 +1,9 @@
 # Local-only validation and training artifacts
-/tests/
-/logs/
+/tests
+/logs
 /outputs/
 /runs/
-/resources/d2w_runtime/
-/.venv/
+/.venv
 /.bootstrap/
 /.env
 /.env.*
@@ -30,3 +29,9 @@
 /MUJOCO_LOG.TXT
 /.idea/
 /.vscode/
+
+# Track only the runtime selected by asset_manifest.json, including its USD layers.
+/resources/d2w_runtime/*
+!/resources/d2w_runtime/asset_manifest.json
+!/resources/d2w_runtime/9ee6693a27f7/
+!/resources/d2w_runtime/9ee6693a27f7/**/*.usd

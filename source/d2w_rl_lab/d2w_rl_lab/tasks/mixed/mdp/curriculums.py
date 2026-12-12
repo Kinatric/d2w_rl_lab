@@ -1,4 +1,4 @@
-"""Curriculum terms for the Go2 mixed-terrain task."""
+"""Curriculum terms for the mixed-terrain task."""
 
 from __future__ import annotations
 
